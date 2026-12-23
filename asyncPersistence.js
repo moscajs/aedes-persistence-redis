@@ -258,7 +258,7 @@ async function updateWithClientData (db, messageIdCache, packetTTL, client, pack
 
   const removed = await db.lrem(clientListKey, 0, pktKey)
   if (removed > 0) {
-    await db.rpush(clientListKey, ...Array(removed).fill(clientUpdateKey))
+    await db.rpush(clientListKey, clientUpdateKey)
   }
 
   const encoded = msgpack.encode(packet)
@@ -430,6 +430,8 @@ class AsyncRedisPersistence {
       return
     }
 
+    // a client matches once per overlapping subscription, but is queued once
+    const clientIds = new Set(subs.map(sub => sub.clientId))
     const pktKey = packetKey(packet.brokerId, packet.brokerCounter)
     const countKey = packetCountKey(packet.brokerId, packet.brokerCounter)
     const ttl = this.#packetTTL(packet)
@@ -439,9 +441,9 @@ class AsyncRedisPersistence {
     if (this.#hasClusters) {
       // do not do this using `mset`, fails in clusters
       await this.#db.set(pktKey, encoded)
-      await this.#db.set(countKey, subs.length)
+      await this.#db.set(countKey, clientIds.size)
     } else {
-      await this.#db.mset(pktKey, encoded, countKey, subs.length)
+      await this.#db.mset(pktKey, encoded, countKey, clientIds.size)
     }
 
     if (ttl > 0) {
@@ -449,8 +451,8 @@ class AsyncRedisPersistence {
       await this.#db.expire(countKey, ttl)
     }
 
-    for (const sub of subs) {
-      const listKey = outgoingKey(sub.clientId)
+    for (const clientId of clientIds) {
+      const listKey = outgoingKey(clientId)
       await this.#db.rpush(listKey, pktKey)
     }
   }
@@ -495,7 +497,7 @@ class AsyncRedisPersistence {
       return origPacket
     }
 
-    const remained = await this.#db.decrby(countKey, removed)
+    const remained = await this.#db.decr(countKey)
     if (remained === 0) {
       if (this.#hasClusters) {
         // do not remove multiple keys at once, fails in clusters

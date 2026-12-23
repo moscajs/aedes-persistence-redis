@@ -51,8 +51,9 @@ async function cleanDB () {
 
 const PACKET_KEY = 'packet:1:42'
 const COUNT_KEY = `${PACKET_KEY}:offlineCount`
+const PUBREL_KEY = 'outgoing:A:1:42'
 
-// queues one packet with an entry in the outgoing list of each given client
+// queues one packet with a matching subscription for each given client id
 async function setUpOutgoing (t, qos, clientIds) {
   const db = await createDB()
   const p = await setUpPersistence(t, '1')
@@ -337,32 +338,48 @@ async function doTest () {
     t.assert.equal(await db.get(COUNT_KEY), '1', 'only B is counted')
   })
 
-  test('clearing a packet queued twice for a client deletes packet and counter', async t => {
-    t.plan(1)
+  test('a client with overlapping subscriptions is queued once', async t => {
+    t.plan(3)
     const client = { id: 'A' }
-    const { db, send, clear } = await setUpOutgoing(t, 1, [client.id, client.id])
+    const { db, instance, send, clear } = await setUpOutgoing(t, 1, [client.id, client.id])
+
+    const packets = await instance.outgoingStream(client).toArray()
+    t.assert.equal(packets.length, 1, 'one copy is queued')
+    t.assert.equal(await db.get(COUNT_KEY), '1', 'the client is counted once')
 
     await send(client, 1)
     await clear(client, 1)
-
     t.assert.deepEqual(await db.keys('*'), [], 'nothing is left')
   })
 
-  test('clearing a packet queued twice for a client after PUBREC deletes packet and counter', async t => {
-    t.plan(2)
-    const client = { id: 'A' }
-    const { db, send, pubrec, clear } = await setUpOutgoing(t, 2, [client.id, client.id])
+  // packet keys repeat when a broker with a fixed id restarts
+  for (const [qos, name, leftover] of [
+    [1, 'packet', PACKET_KEY],
+    [2, 'packet', PACKET_KEY],
+    [2, 'PUBREL', PUBREL_KEY]
+  ]) {
+    test(`QoS ${qos}: a leftover ${name} entry does not lower the counter twice`, async t => {
+      t.plan(3)
+      const a = { id: 'A' }
+      const b = { id: 'B' }
+      const { db, instance, send, pubrec, clear } = await setUpOutgoing(t, qos, [a.id, b.id])
+      await db.lpush('outgoing:A', leftover)
 
-    await send(client, 1)
-    await pubrec(client, 1)
-    t.assert.equal(await db.llen('outgoing:A'), 2, 'both entries are kept')
-    await clear(client, 1)
+      await send(a, 1)
+      if (qos === 2) {
+        await pubrec(a, 1)
+      }
+      await clear(a, 1)
 
-    t.assert.deepEqual(await db.keys('*'), [], 'nothing is left')
-  })
+      const packets = await instance.outgoingStream(b).toArray()
+      t.assert.equal(packets.length, 1, 'B still gets the packet')
+      t.assert.equal(await db.get(COUNT_KEY), '1', 'only B is counted')
+      t.assert.equal(await db.llen('outgoing:A'), 0, 'A has nothing queued')
+    })
+  }
 
   test('clearing a missing packet does not create an empty key', async t => {
-    t.plan(2)
+    t.plan(3)
     const client = { id: 'A' }
     const { db, send, clear } = await setUpOutgoing(t, 1, [client.id])
 
@@ -371,6 +388,7 @@ async function doTest () {
 
     t.assert.equal(await clear(client, 1), undefined, 'no packet is returned')
     t.assert.equal(await db.exists(''), 0, 'no empty key')
+    t.assert.equal(await db.get(COUNT_KEY), '1', 'counter is unchanged')
   })
 
   test('QoS 2 flow deletes packet, counter and PUBREL', async t => {
@@ -382,7 +400,7 @@ async function doTest () {
     await pubrec(client, 1)
     await clear(client, 1)
 
-    t.assert.equal(await db.exists(PACKET_KEY, COUNT_KEY, 'outgoing:A:1:42'), 0, 'all keys are deleted')
+    t.assert.deepEqual(await db.keys('*'), [], 'nothing is left')
   })
 }
 doTest()
