@@ -257,8 +257,8 @@ async function updateWithClientData (db, messageIdCache, packetTTL, client, pack
   messageIdCache.set(messageIdKey, clientUpdateKey)
 
   const removed = await db.lrem(clientListKey, 0, pktKey)
-  if (removed === 1) {
-    await db.rpush(clientListKey, clientUpdateKey)
+  if (removed > 0) {
+    await db.rpush(clientListKey, ...Array(removed).fill(clientUpdateKey))
   }
 
   const encoded = msgpack.encode(packet)
@@ -475,25 +475,27 @@ class AsyncRedisPersistence {
 
     // TODO can be cached in case of wildcard deliveries
     const buf = await this.#db.getBuffer(clientKey)
-
-    let origPacket
-    let pktKey
-    let countKey
-
-    if (buf) {
-      origPacket = msgpack.decode(buf)
-      origPacket.messageId = packet.messageId
-
-      pktKey = packetKey(origPacket.brokerId, origPacket.brokerCounter)
-      countKey = packetCountKey(origPacket.brokerId, origPacket.brokerCounter)
-
-      if (clientKey !== pktKey) { // qos=2
-        await this.#db.del(clientKey)
-      }
+    if (!buf) {
+      return
     }
-    await this.#db.lrem(clientListKey, 0, pktKey)
 
-    const remained = await this.#db.decr(countKey)
+    const origPacket = msgpack.decode(buf)
+    origPacket.messageId = packet.messageId
+
+    const pktKey = packetKey(origPacket.brokerId, origPacket.brokerCounter)
+    const countKey = packetCountKey(origPacket.brokerId, origPacket.brokerCounter)
+
+    if (clientKey !== pktKey) { // qos=2
+      await this.#db.del(clientKey)
+    }
+
+    // the same packet can be cleared again under another messageId
+    const removed = await this.#db.lrem(clientListKey, 0, clientKey)
+    if (removed === 0) {
+      return origPacket
+    }
+
+    const remained = await this.#db.decrby(countKey, removed)
     if (remained === 0) {
       if (this.#hasClusters) {
         // do not remove multiple keys at once, fails in clusters

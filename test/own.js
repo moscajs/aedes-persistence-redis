@@ -49,6 +49,38 @@ async function cleanDB () {
   await db.disconnect()
 }
 
+const PACKET_KEY = 'packet:1:42'
+const COUNT_KEY = `${PACKET_KEY}:offlineCount`
+
+// queues one packet with an entry in the outgoing list of each given client
+async function setUpOutgoing (t, qos, clientIds) {
+  const db = await createDB()
+  const p = await setUpPersistence(t, '1')
+  t.after(() => {
+    cleanUpPersistence(t, p)
+    db.disconnect()
+  })
+  const packet = {
+    cmd: 'publish',
+    topic: 'hello',
+    payload: 'world',
+    qos,
+    retain: false,
+    brokerId: '1',
+    brokerCounter: 42
+  }
+  const subs = clientIds.map(clientId => ({ clientId, topic: 'hello', qos }))
+  await p.instance.outgoingEnqueueCombi(subs, packet)
+
+  return {
+    db,
+    instance: p.instance,
+    send: (client, messageId) => p.instance.outgoingUpdate(client, { ...packet, messageId }),
+    pubrec: (client, messageId) => p.instance.outgoingUpdate(client, { cmd: 'pubrel', messageId }),
+    clear: (client, messageId) => p.instance.outgoingClearMessageId(client, { messageId })
+  }
+}
+
 // testing starts here
 async function doTest () {
   test('external Redis conn', async t => {
@@ -265,6 +297,92 @@ async function doTest () {
     t.assert.equal(wills.length, 0, 'geen wills gevonden als value ontbreekt')
     await db.del('will')
     cleanUpPersistence(t, p)
+  })
+
+  test('clearing a QoS 1 packet under two messageIds keeps it for other clients', async t => {
+    t.plan(4)
+    const a = { id: 'A' }
+    const b = { id: 'B' }
+    const { db, instance, send, clear } = await setUpOutgoing(t, 1, [a.id, b.id])
+
+    await send(a, 1)
+    await send(a, 2)
+    await clear(a, 1)
+    await clear(a, 2)
+
+    const packets = await instance.outgoingStream(b).toArray()
+    t.assert.equal(packets.length, 1, 'B still gets the packet')
+    t.assert.equal(packets[0]?.payload, 'world', 'payload matches')
+    t.assert.equal(await db.get(COUNT_KEY), '1', 'only B is counted')
+
+    await send(b, 3)
+    await clear(b, 3)
+    t.assert.equal(await db.exists(PACKET_KEY, COUNT_KEY), 0, 'packet and counter are deleted')
+  })
+
+  test('clearing a QoS 2 packet under two messageIds keeps it for other clients', async t => {
+    t.plan(2)
+    const a = { id: 'A' }
+    const b = { id: 'B' }
+    const { db, instance, send, pubrec, clear } = await setUpOutgoing(t, 2, [a.id, b.id])
+
+    await send(a, 1)
+    await send(a, 2)
+    await pubrec(a, 1)
+    await clear(a, 1)
+    await clear(a, 2)
+
+    const packets = await instance.outgoingStream(b).toArray()
+    t.assert.equal(packets.length, 1, 'B still gets the packet')
+    t.assert.equal(await db.get(COUNT_KEY), '1', 'only B is counted')
+  })
+
+  test('clearing a packet queued twice for a client deletes packet and counter', async t => {
+    t.plan(1)
+    const client = { id: 'A' }
+    const { db, send, clear } = await setUpOutgoing(t, 1, [client.id, client.id])
+
+    await send(client, 1)
+    await clear(client, 1)
+
+    t.assert.deepEqual(await db.keys('*'), [], 'nothing is left')
+  })
+
+  test('clearing a packet queued twice for a client after PUBREC deletes packet and counter', async t => {
+    t.plan(2)
+    const client = { id: 'A' }
+    const { db, send, pubrec, clear } = await setUpOutgoing(t, 2, [client.id, client.id])
+
+    await send(client, 1)
+    await pubrec(client, 1)
+    t.assert.equal(await db.llen('outgoing:A'), 2, 'both entries are kept')
+    await clear(client, 1)
+
+    t.assert.deepEqual(await db.keys('*'), [], 'nothing is left')
+  })
+
+  test('clearing a missing packet does not create an empty key', async t => {
+    t.plan(2)
+    const client = { id: 'A' }
+    const { db, send, clear } = await setUpOutgoing(t, 1, [client.id])
+
+    await send(client, 1)
+    await db.del(PACKET_KEY)
+
+    t.assert.equal(await clear(client, 1), undefined, 'no packet is returned')
+    t.assert.equal(await db.exists(''), 0, 'no empty key')
+  })
+
+  test('QoS 2 flow deletes packet, counter and PUBREL', async t => {
+    t.plan(1)
+    const client = { id: 'A' }
+    const { db, send, pubrec, clear } = await setUpOutgoing(t, 2, [client.id])
+
+    await send(client, 1)
+    await pubrec(client, 1)
+    await clear(client, 1)
+
+    t.assert.equal(await db.exists(PACKET_KEY, COUNT_KEY, 'outgoing:A:1:42'), 0, 'all keys are deleted')
   })
 }
 doTest()
