@@ -257,7 +257,7 @@ async function updateWithClientData (db, messageIdCache, packetTTL, client, pack
   messageIdCache.set(messageIdKey, clientUpdateKey)
 
   const removed = await db.lrem(clientListKey, 0, pktKey)
-  if (removed === 1) {
+  if (removed > 0) {
     await db.rpush(clientListKey, clientUpdateKey)
   }
 
@@ -430,6 +430,8 @@ class AsyncRedisPersistence {
       return
     }
 
+    // a client matches once per overlapping subscription, but is queued once
+    const clientIds = new Set(subs.map(sub => sub.clientId))
     const pktKey = packetKey(packet.brokerId, packet.brokerCounter)
     const countKey = packetCountKey(packet.brokerId, packet.brokerCounter)
     const ttl = this.#packetTTL(packet)
@@ -439,9 +441,9 @@ class AsyncRedisPersistence {
     if (this.#hasClusters) {
       // do not do this using `mset`, fails in clusters
       await this.#db.set(pktKey, encoded)
-      await this.#db.set(countKey, subs.length)
+      await this.#db.set(countKey, clientIds.size)
     } else {
-      await this.#db.mset(pktKey, encoded, countKey, subs.length)
+      await this.#db.mset(pktKey, encoded, countKey, clientIds.size)
     }
 
     if (ttl > 0) {
@@ -449,8 +451,8 @@ class AsyncRedisPersistence {
       await this.#db.expire(countKey, ttl)
     }
 
-    for (const sub of subs) {
-      const listKey = outgoingKey(sub.clientId)
+    for (const clientId of clientIds) {
+      const listKey = outgoingKey(clientId)
       await this.#db.rpush(listKey, pktKey)
     }
   }
@@ -475,23 +477,25 @@ class AsyncRedisPersistence {
 
     // TODO can be cached in case of wildcard deliveries
     const buf = await this.#db.getBuffer(clientKey)
-
-    let origPacket
-    let pktKey
-    let countKey
-
-    if (buf) {
-      origPacket = msgpack.decode(buf)
-      origPacket.messageId = packet.messageId
-
-      pktKey = packetKey(origPacket.brokerId, origPacket.brokerCounter)
-      countKey = packetCountKey(origPacket.brokerId, origPacket.brokerCounter)
-
-      if (clientKey !== pktKey) { // qos=2
-        await this.#db.del(clientKey)
-      }
+    if (!buf) {
+      return
     }
-    await this.#db.lrem(clientListKey, 0, pktKey)
+
+    const origPacket = msgpack.decode(buf)
+    origPacket.messageId = packet.messageId
+
+    const pktKey = packetKey(origPacket.brokerId, origPacket.brokerCounter)
+    const countKey = packetCountKey(origPacket.brokerId, origPacket.brokerCounter)
+
+    if (clientKey !== pktKey) { // qos=2
+      await this.#db.del(clientKey)
+    }
+
+    // the same packet can be cleared again under another messageId
+    const removed = await this.#db.lrem(clientListKey, 0, clientKey)
+    if (removed === 0) {
+      return origPacket
+    }
 
     const remained = await this.#db.decr(countKey)
     if (remained === 0) {
